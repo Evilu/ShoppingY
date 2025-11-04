@@ -5,6 +5,7 @@ export type ShippingServiceType = 'STANDARD' | 'EXPRESS' | 'OVERNIGHT';
 type CarrierType = 'FEDEX' | 'UPS' | 'DHL' | 'USPS';
 
 export interface OrderItem {
+    category: any;
     productId: string;
     sku: string;
     name: string;
@@ -14,6 +15,8 @@ export interface OrderItem {
 }
 
 export interface Address {
+    zipCode: any;
+    street: any;
     firstName: string;
     lastName: string;
     email: string;
