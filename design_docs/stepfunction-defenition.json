@@ -1,0 +1,409 @@
+{
+  "Comment": "Order Processing Workflow - Orchestrates the complete order fulfillment process",
+  "StartAt": "ValidateOrder",
+  "States": {
+    "ValidateOrder": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${OrderValidationFunction}",
+        "Payload": {
+          "order.$": "$.order",
+          "correlationId.$": "$.correlationId"
+        }
+      },
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["ValidationError"],
+          "Next": "OrderValidationFailed"
+        }
+      ],
+      "Next": "ParallelProcessing"
+    },
+
+    "ParallelProcessing": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "CalculatePricing",
+          "States": {
+            "CalculatePricing": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${PricingServiceFunction}",
+                "Payload": {
+                  "orderId.$": "$.order.orderId",
+                  "items.$": "$.order.items",
+                  "promotionCodes.$": "$.order.promotionCodes",
+                  "shippingAddress.$": "$.order.shippingAddress",
+                  "correlationId.$": "$.correlationId"
+                }
+              },
+              "ResultPath": "$.pricing",
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 1,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "ReserveInventory",
+          "States": {
+            "ReserveInventory": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${InventoryServiceFunction}",
+                "Payload": {
+                  "orderId.$": "$.order.orderId",
+                  "items.$": "$.order.items",
+                  "action": "RESERVE",
+                  "correlationId.$": "$.correlationId"
+                }
+              },
+              "ResultPath": "$.inventoryReservation",
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 2,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "Catch": [
+                {
+                  "ErrorEquals": ["InsufficientInventoryError"],
+                  "Next": "ReleaseInventory"
+                }
+              ],
+              "End": true
+            },
+            "ReleaseInventory": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${InventoryServiceFunction}",
+                "Payload": {
+                  "orderId.$": "$.order.orderId",
+                  "action": "RELEASE",
+                  "correlationId.$": "$.correlationId"
+                }
+              },
+              "Next": "InventoryReservationFailed"
+            },
+            "InventoryReservationFailed": {
+              "Type": "Fail",
+              "Error": "InventoryReservationFailed",
+              "Cause": "Unable to reserve inventory for order items"
+            }
+          }
+        }
+      ],
+      "ResultPath": "$.parallelResults",
+      "Next": "GenerateInvoice"
+    },
+
+    "GenerateInvoice": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${InvoiceServiceFunction}",
+        "Payload": {
+          "order.$": "$.order",
+          "pricing.$": "$.parallelResults[0].pricing",
+          "correlationId.$": "$.correlationId"
+        }
+      },
+      "ResultPath": "$.invoice",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 1,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Next": "ProcessPayment"
+    },
+
+    "ProcessPayment": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${PaymentServiceFunction}",
+        "Payload": {
+          "orderId.$": "$.order.orderId",
+          "amount.$": "$.parallelResults[0].pricing.Payload.total",
+          "currency": "USD",
+          "paymentMethod.$": "$.order.paymentMethod",
+          "customerId.$": "$.order.customerId",
+          "correlationId.$": "$.correlationId"
+        }
+      },
+      "ResultPath": "$.payment",
+      "Retry": [
+        {
+          "ErrorEquals": ["PaymentRetryableError"],
+          "IntervalSeconds": 5,
+          "MaxAttempts": 3,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["PaymentDeclinedError", "PaymentError"],
+          "Next": "PaymentFailed"
+        }
+      ],
+      "Next": "CreateShipment"
+    },
+
+    "CreateShipment": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${ShippingServiceFunction}",
+        "Payload": {
+          "orderId.$": "$.order.orderId",
+          "items.$": "$.order.items",
+          "shippingAddress.$": "$.order.shippingAddress",
+          "shippingMethod.$": "$.order.shippingMethod",
+          "correlationId.$": "$.correlationId"
+        }
+      },
+      "ResultPath": "$.shipment",
+      "Retry": [
+        {
+          "ErrorEquals": ["States.TaskFailed"],
+          "IntervalSeconds": 2,
+          "MaxAttempts": 5,
+          "BackoffRate": 2.0
+        }
+      ],
+      "Next": "SendNotifications"
+    },
+
+    "SendNotifications": {
+      "Type": "Parallel",
+      "Branches": [
+        {
+          "StartAt": "SendOrderConfirmationEmail",
+          "States": {
+            "SendOrderConfirmationEmail": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${NotificationServiceFunction}",
+                "Payload": {
+                  "type": "ORDER_CONFIRMATION",
+                  "orderId.$": "$.order.orderId",
+                  "customerId.$": "$.order.customerId",
+                  "email.$": "$.order.shippingAddress.email",
+                  "orderDetails.$": "$",
+                  "correlationId.$": "$.correlationId"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "SendShippingNotification",
+          "States": {
+            "SendShippingNotification": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::lambda:invoke",
+              "Parameters": {
+                "FunctionName": "${NotificationServiceFunction}",
+                "Payload": {
+                  "type": "SHIPPING_CONFIRMATION",
+                  "orderId.$": "$.order.orderId",
+                  "customerId.$": "$.order.customerId",
+                  "email.$": "$.order.shippingAddress.email",
+                  "trackingNumber.$": "$.shipment.Payload.trackingNumber",
+                  "carrier.$": "$.shipment.Payload.carrier",
+                  "correlationId.$": "$.correlationId"
+                }
+              },
+              "Retry": [
+                {
+                  "ErrorEquals": ["States.TaskFailed"],
+                  "IntervalSeconds": 5,
+                  "MaxAttempts": 3,
+                  "BackoffRate": 2.0
+                }
+              ],
+              "End": true
+            }
+          }
+        },
+        {
+          "StartAt": "PublishOrderCompletedEvent",
+          "States": {
+            "PublishOrderCompletedEvent": {
+              "Type": "Task",
+              "Resource": "arn:aws:states:::events:putEvents",
+              "Parameters": {
+                "Entries": [
+                  {
+                    "Source": "OrderService",
+                    "DetailType": "OrderCompleted",
+                    "Detail": {
+                      "orderId.$": "$.order.orderId",
+                      "customerId.$": "$.order.customerId",
+                      "orderNumber.$": "$.order.orderNumber",
+                      "totalAmount.$": "$.parallelResults[0].pricing.Payload.total",
+                      "trackingNumber.$": "$.shipment.Payload.trackingNumber",
+                      "correlationId.$": "$.correlationId"
+                    },
+                    "EventBusName": "${EventBusName}"
+                  }
+                ]
+              },
+              "End": true
+            }
+          }
+        }
+      ],
+      "Next": "UpdateOrderStatus"
+    },
+
+    "UpdateOrderStatus": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::dynamodb:updateItem",
+      "Parameters": {
+        "TableName": "${OrderTableName}",
+        "Key": {
+          "PK": {
+            "S.$": "States.Format('ORDER#{}', $.order.orderId)"
+          },
+          "SK": {
+            "S": "METADATA"
+          }
+        },
+        "UpdateExpression": "SET #status = :status, #updatedAt = :updatedAt, #payment = :payment, #shipment = :shipment",
+        "ExpressionAttributeNames": {
+          "#status": "status",
+          "#updatedAt": "updatedAt",
+          "#payment": "payment",
+          "#shipment": "shipment"
+        },
+        "ExpressionAttributeValues": {
+          ":status": {
+            "S": "COMPLETED"
+          },
+          ":updatedAt": {
+            "S.$": "$$.State.EnteredTime"
+          },
+          ":payment": {
+            "M": {
+              "paymentId": {
+                "S.$": "$.payment.Payload.paymentId"
+              },
+              "transactionId": {
+                "S.$": "$.payment.Payload.transactionId"
+              },
+              "status": {
+                "S": "CAPTURED"
+              }
+            }
+          },
+          ":shipment": {
+            "M": {
+              "shipmentId": {
+                "S.$": "$.shipment.Payload.shipmentId"
+              },
+              "trackingNumber": {
+                "S.$": "$.shipment.Payload.trackingNumber"
+              },
+              "carrier": {
+                "S.$": "$.shipment.Payload.carrier"
+              }
+            }
+          }
+        }
+      },
+      "Next": "OrderCompleted"
+    },
+
+    "OrderCompleted": {
+      "Type": "Succeed",
+      "Comment": "Order has been successfully processed"
+    },
+
+    "OrderValidationFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${OrderServiceFunction}",
+        "Payload": {
+          "action": "CANCEL",
+          "orderId.$": "$.order.orderId",
+          "reason": "VALIDATION_FAILED",
+          "correlationId.$": "$.correlationId"
+        }
+      },
+      "Next": "OrderFailed"
+    },
+
+    "PaymentFailed": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::lambda:invoke",
+      "Parameters": {
+        "FunctionName": "${CompensationFunction}",
+        "Payload": {
+          "orderId.$": "$.order.orderId",
+          "actions": [
+            {
+              "service": "inventory",
+              "action": "RELEASE",
+              "data.$": "$.inventoryReservation"
+            },
+            {
+              "service": "order",
+              "action": "UPDATE_STATUS",
+              "status": "PAYMENT_FAILED"
+            },
+            {
+              "service": "notification",
+              "action": "SEND",
+              "type": "PAYMENT_FAILED",
+              "email.$": "$.order.shippingAddress.email"
+            }
+          ],
+          "correlationId.$": "$.correlationId"
+        }
+      },
+      "Next": "OrderFailed"
+    },
+
+    "OrderFailed": {
+      "Type": "Fail",
+      "Error": "OrderProcessingFailed",
+      "Cause": "Order could not be completed due to an error in processing"
+    }
+  }
+}
