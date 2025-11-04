@@ -147,21 +147,35 @@ export class OrderHandler {
 
   private async reserveInventory(order: Order): Promise<{ success: boolean; reservationId?: string; message?: string }> {
     return inventoryCircuitBreaker.execute(async () => {
+      // Call the improved inventory service with RESERVE action
+      const payload = {
+        action: 'RESERVE',
+        orderId: order.orderId,
+        items: order.items.map((i) => ({
+          productId: i.productId,
+          sku: i.sku,
+          quantity: i.quantity
+        })),
+        requestId: order.requestId,
+        ttlDays: 1, // Reservation expires in 1 day
+      };
+
       await events.send(
         new PutEventsCommand({
           Entries: [
             {
               Source: 'OrderService',
               DetailType: 'InventoryReservationRequested',
-              Detail: JSON.stringify({
-                orderId: order.orderId,
-                items: order.items.map((i) => ({ productId: i.productId, sku: i.sku, quantity: i.quantity })),
-              }),
+              Detail: JSON.stringify(payload),
               EventBusName: config.eventBusName,
             },
           ],
         })
       );
+
+      // For synchronous flow, you would call the inventory Lambda directly
+      // const response = await lambda.invoke({ FunctionName: 'InventoryFunction', Payload: JSON.stringify(payload) });
+
       return { success: true, reservationId: `res_${uuidv4()}` };
     });
   }
@@ -355,6 +369,3 @@ export class OrderHandler {
     };
   }
 }
-
-
-

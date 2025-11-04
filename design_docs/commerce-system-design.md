@@ -95,15 +95,71 @@ The system consists of the following microservices:
 ### 4. Inventory Service
 
 **Responsibilities:**
-- Check product availability
-- Reserve inventory during checkout
-- Update stock levels
-- Handle inventory releases on cancellation
+- Check product availability across multiple items
+- Reserve inventory atomically during checkout with TTL
+- Release reservations on order cancellation or expiration
+- Handle compensating transactions for partial failures
+- Administrative stock adjustments (restocking, corrections)
+- Prevent overselling through optimistic locking
 
 **Technology Stack:**
-- AWS Lambda
-- DynamoDB with optimistic locking
-- SQS for inventory updates
+- AWS Lambda (Node.js runtime)
+- DynamoDB for inventory records with conditional updates
+- DynamoDB for reservation tracking with TTL
+- Optimistic locking to prevent race conditions
+
+**API Actions:**
+- `CHECK`: Validate availability without modifying stock
+- `RESERVE`: Atomically decrement stock and create reservation record
+- `RELEASE`: Restore reserved stock and mark reservation as consumed
+- `ADJUST`: Administrative stock level modifications
+
+**Key Features:**
+- **Atomic Reservations**: Uses DynamoDB conditional expressions to ensure stock never goes negative
+- **Automatic Compensation**: Rolls back partial reservations if any item fails
+- **TTL-Based Cleanup**: Reservations expire automatically, preventing indefinite locks
+- **Idempotency**: Request IDs prevent duplicate reservations
+- **Audit Trail**: All reservations tracked with metadata for debugging
+
+**Error Handling:**
+- Insufficient stock returns clear availability information
+- Partial reservation failures trigger automatic rollback
+- Concurrent reservation conflicts are detected and rejected
+- Network failures utilize exponential backoff retry
+
+**Key Events Published:**
+- `InventoryReserved`
+- `InventoryReleased`
+- `InventoryAdjusted`
+- `LowStockAlert`
+
+**Database Schema:**
+
+Inventory Table:
+```
+PK: PRODUCT#{productId}
+SK: SKU#{sku} | META
+Attributes:
+- stock (number)
+- reservedStock (number)
+- reorderPoint (number)
+- updatedAt (ISO timestamp)
+```
+
+Reservations Table:
+```
+PK: RESERVATION#{reservationId}
+SK: METADATA
+Attributes:
+- reservationId
+- orderId
+- requestId (for idempotency)
+- items[] (productId, sku, quantity)
+- released (boolean)
+- releasedAt (ISO timestamp)
+- createdAt (ISO timestamp)
+- ttl (Unix timestamp for auto-cleanup)
+```
 
 ### 5. Shipping Service
 
